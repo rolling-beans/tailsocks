@@ -1,12 +1,15 @@
 #!/system/bin/sh
-# Narrow watchdog for the runaway tr created by TailSocks RootDaemon.wakeRootDaemon().
-# No boot persistence; root-owned reports live under /data/local/tmp.
+# Root-only watchdog for the Toybox tr/procfs EOF loop in RootDaemon.wakeRootDaemon().
+# The monitor and its reports persist under /data/adb.
 
-SCRIPT=/data/local/tmp/tailsocks-tr-watchdog.sh
-DATA=/data/local/tmp/tailsocks-tr-watchdog
+SCRIPT=/data/adb/tailsocks-tr-watchdog.sh
+DATA=/data/adb/tailsocks-tr-watchdog
 STATE=$DATA/state
 LOG=$DATA/watchdog.log
 PIDFILE=$DATA/watchdog.pid
+LIFECYCLE_LOCK=$DATA/lifecycle.lock
+MONITOR_LOCK=$DATA/monitor.lock
+umask 077
 THRESHOLD=20
 STREAK_LIMIT=5
 INTERVAL=1
@@ -39,18 +42,27 @@ is_target() {
     tp=$1
     [ -r "/proc/$tp/comm" ] || return 1
     [ "$(cat "/proc/$tp/comm" 2>/dev/null)" = tr ] || return 1
-    uid=$(awk '/^Uid:/ {print $2; exit}' "/proc/$tp/status" 2>/dev/null)
-    [ "$uid" = 0 ] || return 1
+    uid=$(awk '/^Uid:/ {print $2 ":" $3; exit}' "/proc/$tp/status" 2>/dev/null)
+    [ "$uid" = 0:0 ] || return 1
+    [ "$(readlink "/proc/$tp/exe" 2>/dev/null)" = /system/bin/toybox ] || return 1
 
     # Exact argv bytes: "tr\0\\0\0\\n\0".
-    cmdhex=$(od -An -tx1 "/proc/$tp/cmdline" 2>/dev/null)
-    echo "$cmdhex" | grep -Eq '74 72 00 5c 30 00 5c 6e 00' || return 1
+    cmdhex=$(od -An -v -tx1 "/proc/$tp/cmdline" 2>/dev/null) || return 1
+    set -- $cmdhex
+    [ "$*" = "74 72 00 5c 30 00 5c 6e 00" ] || return 1
 
     # Fail closed unless the TailSocks app is still in the ancestry.
     parent=$(awk '{sub(/^.*\) /,""); print $2}' "/proc/$tp/stat" 2>/dev/null)
     depth=0
     while [ -n "$parent" ] && [ "$parent" -gt 1 ] 2>/dev/null && [ "$depth" -lt 10 ]; do
-        grep -aFq 'io.github.bropines.tailscaled' "/proc/$parent/cmdline" 2>/dev/null && return 0
+        # Android app_process argv[0] is the package name; never match
+        # an SSH command or a shell argument containing the package string.
+        ancestor_arg=
+        if IFS= read -r -d '' ancestor_arg < "/proc/$parent/cmdline" 2>/dev/null &&
+            [ "$ancestor_arg" = io.github.bropines.tailscaled ] &&
+            [ "$(readlink "/proc/$parent/exe" 2>/dev/null)" = /system/bin/app_process64 ]; then
+            return 0
+        fi
         parent=$(awk '{sub(/^.*\) /,""); print $2}' "/proc/$parent/stat" 2>/dev/null)
         depth=$((depth + 1))
     done
@@ -71,10 +83,28 @@ capture_report() {
         uname -a
         echo "uptime=$(cat /proc/uptime)"
         echo
+        echo
         echo "=== PROCESS TABLE ==="
         ps -A -o PID,PPID,UID,STAT,ELAPSED,%CPU,%MEM,ARGS 2>&1 | grep -E '(^ *LABEL|tr|tailscaled|libtailscale)' | grep -v grep | head -160
         echo
         echo "=== TARGET ==="
+        stdin_target=$(readlink "/proc/$p/fd/0" 2>/dev/null)
+        echo "stdin_target=$stdin_target"
+        case "$stdin_target" in
+            /proc/[0-9]*/cmdline)
+                source_pid=$(printf '%s' "$stdin_target" | sed 's#^/proc/##; s#/cmdline$##')
+                echo "=== CMDLINE SOURCE PID $source_pid ==="
+                if [ -r "/proc/$source_pid/status" ]; then
+                    cat "/proc/$source_pid/status" 2>&1 | grep -E '^(Name|Pid|PPid|State|Uid):'
+                    echo "-- source cmdline bytes --"
+                    od -An -tx1c "/proc/$source_pid/cmdline" 2>&1
+                    echo "-- source stat --"
+                    cat "/proc/$source_pid/stat" 2>&1
+                else
+                    echo "source_pid_exited=1"
+                fi
+                ;;
+        esac
         cat "/proc/$p/status" 2>&1
         echo "-- cmdline bytes --"; od -An -tx1c "/proc/$p/cmdline" 2>&1
         echo "-- stat --"; cat "/proc/$p/stat" 2>&1
@@ -117,6 +147,7 @@ capture_report() {
         echo
         echo "=== TAILSOCKS LOGCAT ==="
         logcat -b all -d -v threadtime -t 8000 2>/dev/null | grep -iE 'RootUtils|TailscaledService|daemon-wake|root shell timed out|network moved|network reaches the internet|tailscaled' | tail -200
+        echo
     } > "$report" 2>&1
     chmod 600 "$report"
     log "EVENT pid=$p start=$start reason=$reason cpu=$cpu% streak=$streak report=$report"
@@ -124,41 +155,63 @@ capture_report() {
 
 monitor_loop() {
     [ "$(id -u)" = 0 ] || { echo "ERROR: monitor must run as root" >&2; exit 2; }
-    mkdir -p "$STATE"; chmod 700 "$DATA" "$STATE"
+    mkdir -p "$STATE" || exit 1
+    chmod 700 "$DATA" "$STATE" || exit 1
+    # Hold the same inode for the entire monitor lifetime. Never unlink locks.
+    exec 8>> "$MONITOR_LOCK" || exit 1
+    /system/bin/toybox flock -xn 8 8>&8 || { log "MONITOR_LOCK_BUSY pid=$$"; exit 1; }
+    for sf in "$STATE"/*; do
+        [ -e "$sf" ] && rm -f "$sf"
+    done
+    own_start=$(proc_start_ticks "$$")
+    [ -n "$own_start" ] || exit 1
+    printf '%s %s\n' "$$" "$own_start" > "$PIDFILE.tmp" || exit 1
+    mv -f "$PIDFILE.tmp" "$PIDFILE" || exit 1
     HZ=$(getconf CLK_TCK 2>/dev/null)
     case "$HZ" in ''|*[!0-9]*|0) HZ=100 ;; esac
     log "START pid=$$ HZ=$HZ threshold=$THRESHOLD% streak=$STREAK_LIMIT interval=$INTERVAL"
     loops=0
 
     while :; do
-        now_cs=$(awk '{printf "%.0f\n",$1*100}' /proc/uptime 2>/dev/null)
-        [ -n "$now_cs" ] || now_cs=0
-
         for p in $(pgrep -x tr 2>/dev/null); do
             is_target "$p" || { rm -f "$STATE/$p" "$STATE/$p.reported"; continue; }
 
+            # Timestamp each PID immediately before reading its counters. A
+            # report for an earlier PID can take several seconds; a loop-wide
+            # timestamp would then inflate the next PID's calculated CPU%.
+            sample_cs=$(awk '{printf "%.0f\n",$1*100}' /proc/uptime 2>/dev/null)
+            [ -n "$sample_cs" ] || continue
             values=$(awk '{sub(/^.*\) /,""); print $2,$12+$13,$20}' "/proc/$p/stat" 2>/dev/null)
             [ -n "$values" ] || continue
             set -- $values
+            [ "$#" -eq 3 ] || continue
             ppid=$1 ticks=$2 start=$3
             sf=$STATE/$p
-            old_start= old_ticks=0 old_cs=$now_cs streak=0
+            old_start= old_ticks=0 old_cs=$sample_cs streak=0
             if [ -r "$sf" ]; then read old_start old_ticks old_cs streak < "$sf"; fi
 
+            [ "$old_start" = "$start" ] || { streak=0; rm -f "$sf.reported"; }
             cpu=0
-            if [ "$old_start" = "$start" ] && [ "$now_cs" -gt "$old_cs" ] 2>/dev/null; then
-                dticks=$((ticks-old_ticks)); dcs=$((now_cs-old_cs))
+            if [ "$old_start" = "$start" ] && [ "$sample_cs" -gt "$old_cs" ] 2>/dev/null; then
+                dticks=$((ticks-old_ticks)); dcs=$((sample_cs-old_cs))
                 [ "$dticks" -ge 0 ] || dticks=0
                 cpu=$((dticks*10000/(HZ*dcs)))
-                if [ "$cpu" -ge "$THRESHOLD" ]; then
+                # Single-thread tr cannot sustain >100%; reject timing artifacts.
+                if [ "$cpu" -gt 110 ]; then
+                    log "INVALID_SAMPLE pid=$p cpu=$cpu% dticks=$dticks elapsed_cs=$dcs"
+                    cpu=0
+                    streak=0
+                elif [ "$cpu" -ge "$THRESHOLD" ]; then
                     streak=$((streak+1))
-                    log "sample pid=$p ppid=$ppid cpu=$cpu% streak=$streak"
+                    log "sample pid=$p ppid=$ppid cpu=$cpu% streak=$streak dticks=$dticks elapsed_cs=$dcs"
                 else
                     streak=0
                 fi
+            else
+                streak=0
             fi
-            age_cs=$((now_cs-start*100/HZ))
-            printf '%s %s %s %s\n' "$start" "$ticks" "$now_cs" "$streak" > "$sf"
+            age_cs=$((sample_cs-start*100/HZ))
+            printf '%s %s %s %s\n' "$start" "$ticks" "$sample_cs" "$streak" > "$sf"
 
             if [ "$age_cs" -ge 3000 ] && [ "$streak" -lt "$STREAK_LIMIT" ] && [ ! -e "$sf.reported" ]; then
                 capture_report "$p" "$start" "runtime-over-30s-observation-only" "$cpu" "$streak"
@@ -235,37 +288,70 @@ monitor_loop() {
     done
 }
 
+proc_start_ticks() {
+    awk '{sub(/^.*\) /,""); print $20}' "/proc/$1/stat" 2>/dev/null
+}
+
+is_monitor_process() {
+    mp=$1
+    expected_start=$2
+    [ -n "$mp" ] && [ -n "$expected_start" ] || return 1
+    current_start=$(proc_start_ticks "$mp")
+    [ "$current_start" = "$expected_start" ] || return 1
+    # Match the exact argv of our detached shell, not a command mentioning it.
+    (
+        IFS= read -r -d '' arg0 &&
+        IFS= read -r -d '' arg1 &&
+        IFS= read -r -d '' arg2 &&
+        [ "$arg0" = /system/bin/sh ] &&
+        [ "$arg1" = "$SCRIPT" ] &&
+        [ "$arg2" = monitor ] &&
+        ! IFS= read -r -d '' extra
+    ) < "/proc/$mp/cmdline" 2>/dev/null
+}
+
 start_monitor() {
     [ "$(id -u)" = 0 ] || { echo "ERROR: run as root" >&2; exit 2; }
     mkdir -p "$STATE"; chmod 700 "$DATA" "$STATE"
     if [ -r "$PIDFILE" ]; then
-        read oldpid < "$PIDFILE"
-        if [ -n "$oldpid" ] && kill -0 "$oldpid" 2>/dev/null &&
-           grep -aFq "$SCRIPT" "/proc/$oldpid/cmdline" 2>/dev/null; then
-            echo "RUNNING pid=$oldpid"; exit 0
+        read oldpid oldstart < "$PIDFILE"
+        if is_monitor_process "$oldpid" "$oldstart"; then
+            echo "RUNNING pid=$oldpid start=$oldstart"; exit 0
         fi
+        log "STALE_PIDFILE pid=$oldpid start=$oldstart"
+        rm -f "$PIDFILE"
     fi
-    /system/bin/toybox nohup /system/bin/sh "$SCRIPT" monitor >> "$LOG" 2>&1 </dev/null &
-    newpid=$!; echo "$newpid" > "$PIDFILE"; chmod 600 "$PIDFILE"
-    sleep 1
-    if kill -0 "$newpid" 2>/dev/null; then
-        echo "STARTED pid=$newpid"; tail -8 "$LOG"
-    else
-        echo "FAILED"; tail -80 "$LOG"; exit 1
-    fi
+    /system/bin/toybox nohup /system/bin/sh "$SCRIPT" monitor >> "$LOG" 2>&1 </dev/null 9>&- &
+    newpid=$!
+    attempts=0
+    while [ "$attempts" -lt 5 ]; do
+        sleep 1
+        if [ -r "$PIDFILE" ]; then
+            read actualpid actualstart < "$PIDFILE"
+            if is_monitor_process "$actualpid" "$actualstart"; then
+                echo "RUNNING pid=$actualpid start=$actualstart"
+                return 0
+            fi
+        fi
+        kill -0 "$newpid" 2>/dev/null || break
+        attempts=$((attempts+1))
+    done
+    echo "FAILED"; tail -20 "$LOG"; return 1
 }
 
 stop_monitor() {
     [ -r "$PIDFILE" ] || { echo "NOT RUNNING"; exit 0; }
-    read p < "$PIDFILE"
-    if [ -n "$p" ] && kill -0 "$p" 2>/dev/null &&
-       grep -aFq "$SCRIPT" "/proc/$p/cmdline" 2>/dev/null; then
+    read p expected_start < "$PIDFILE"
+    if is_monitor_process "$p" "$expected_start"; then
         kill -TERM "$p" 2>/dev/null || true
         sleep 1
-        if kill -0 "$p" 2>/dev/null && grep -aFq "$SCRIPT" "/proc/$p/cmdline" 2>/dev/null; then
+        if is_monitor_process "$p" "$expected_start"; then
             kill -KILL "$p" 2>/dev/null || true
         fi
-        echo "STOP SIGNAL SENT pid=$p"
+        if is_monitor_process "$p" "$expected_start"; then
+            echo "FAILED TO STOP pid=$p"; return 1
+        fi
+        echo "STOPPED pid=$p"
     else
         echo "NOT RUNNING (stale pidfile)"
     fi
@@ -282,10 +368,9 @@ test_notification() {
 
 status_monitor() {
     if [ -r "$PIDFILE" ]; then
-        read p < "$PIDFILE"
-        if [ -n "$p" ] && kill -0 "$p" 2>/dev/null &&
-           grep -aFq "$SCRIPT" "/proc/$p/cmdline" 2>/dev/null; then
-            echo "RUNNING pid=$p"
+        read p expected_start < "$PIDFILE"
+        if is_monitor_process "$p" "$expected_start"; then
+            echo "RUNNING pid=$p start=$expected_start"
         else
             echo "STOPPED (stale pidfile)"
         fi
@@ -294,12 +379,21 @@ status_monitor() {
     fi
     echo "LOG=$LOG"
     echo "REPORTS=$DATA/event-*.log"
-    ps -A -o PID,PPID,STAT,ELAPSED,%CPU,ARGS 2>/dev/null | grep -E 'tr-watchdog|[[:space:]]tr([[:space:]]|$)' | grep -v grep
+    ps -A -o PID,PPID,STAT,ELAPSED,%CPU,ARGS 2>/dev/null | grep -E 'tr-watchdog|[[:space:]]tr([[:space:]]|$)' | grep -v grep || :
 }
 
+with_lifecycle_lock() (
+    [ "$(id -u)" = 0 ] || { echo "ERROR: run as root" >&2; exit 2; }
+    mkdir -p "$STATE" || exit 1
+    chmod 700 "$DATA" "$STATE" || exit 1
+    exec 9>> "$LIFECYCLE_LOCK" || exit 1
+    /system/bin/toybox flock -x 9 9>&9 || exit 1
+    "$@"
+)
+
 case "$1" in
-    start) start_monitor ;;
-    stop) stop_monitor ;;
+    start) with_lifecycle_lock start_monitor ;;
+    stop) with_lifecycle_lock stop_monitor ;;
     status) status_monitor ;;
     tail) tail -n 100 "$LOG" 2>/dev/null ;;
     test-notification) test_notification ;;
