@@ -87,22 +87,30 @@ internal object RootDaemon {
     }
 
     /**
-     * Tells the root daemon that the network moved: SIGUSR1 makes it re-read
-     * the default route from TS_NETROUTE_FILE and wake its network monitor
-     * (patch 06), as the app's own child daemon is woken from the bridge. The
-     * app cannot signal a root process itself. Matched by its `--socket=`
-     * argument and, like [daemonMarksByEnviron], only a process with a state
-     * directory: the CLI is the same binary.
+     * Builds the root-shell script that wakes the daemon for this socket.
+     *
+     * Read the NUL-separated cmdline directly. Toybox tr can spin forever if
+     * the target exits after /proc/PID/cmdline has been opened; grep handles
+     * that procfs EOF correctly. Match NUL-delimited arguments exactly. Do not use
+     * grep -q, so the complete procfs record is consumed.
      */
-    fun wakeRootDaemon(socketPath: String): Boolean {
+    internal fun wakeRootDaemonScript(socketPath: String): String {
         val pat = shQuote("--socket=$socketPath")
-        val script = buildString {
-            append("for p in \$(pgrep -f -- $pat 2>/dev/null); do\n")
-            append("    tr '\\0' '\\n' < /proc/\$p/cmdline 2>/dev/null | grep -q '^--statedir=' || continue\n")
+        return buildString {
+            append("for p in \$(pgrep -f -- '--socket=' 2>/dev/null); do\n")
+            append("    grep -azFx -- $pat /proc/\$p/cmdline >/dev/null 2>&1 || continue\n")
+            append("    grep -az -- '^--statedir=' /proc/\$p/cmdline >/dev/null 2>&1 || continue\n")
             append("    kill -USR1 \$p 2>/dev/null && echo woken\n")
             append("done\n")
         }
-        val res = runSu("daemon-wake", script, timeoutMs = 8_000L, quiet = true)
+    }
+
+    /**
+     * Tells the root daemon that the network moved: SIGUSR1 makes it re-read
+     * the default route from TS_NETROUTE_FILE and wake its network monitor.
+     */
+    fun wakeRootDaemon(socketPath: String): Boolean {
+        val res = runSu("daemon-wake", wakeRootDaemonScript(socketPath), timeoutMs = 8_000L, quiet = true)
         return res.ok && res.output.contains("woken")
     }
 

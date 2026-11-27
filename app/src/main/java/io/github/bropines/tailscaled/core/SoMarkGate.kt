@@ -73,19 +73,20 @@ internal object SoMarkGate {
      * Returns null when nothing can be read, which leaves the log's verdict
      * standing — the gate's failure mode is "no exit node", never a loop.
      */
-    internal fun daemonMarksByEnviron(context: Context): SoMarkVerdict? {
-        val libDir = context.applicationInfo?.nativeLibraryDir ?: return null
-        val script = buildString {
+    internal fun daemonMarksByEnvironScript(libDir: String): String =
+        buildString {
             append("for p in \$(pidof libtailscale.so 2>/dev/null); do\n")
             // The binary is the CLI as well (ts_include_cli): a `tailscale`
             // command running through the root wrapper is the same file under the
             // same name. Only a process with a state directory is a daemon.
-            append("    tr '\\0' '\\n' < /proc/\$p/cmdline 2>/dev/null | grep -q '^--statedir=' || continue\n")
+            append("    grep -az -- '^--statedir=' /proc/\$p/cmdline >/dev/null 2>&1 || continue\n")
             append("    exe=\$(readlink /proc/\$p/exe 2>/dev/null)\n")
             append("    case \"\$exe\" in ${shQuote(libDir)}*) echo SOMARK_ENV_OURS; break;; esac\n")
             append("done\n")
         }
-        val res = runSu("somark-environ", script, timeoutMs = 8_000L)
+    internal fun daemonMarksByEnviron(context: Context): SoMarkVerdict? {
+        val libDir = context.applicationInfo?.nativeLibraryDir ?: return null
+        val res = runSu("somark-environ", daemonMarksByEnvironScript(libDir), timeoutMs = 8_000L)
         if (!res.ok) return null
         // Note what is NOT checked: TS_VPN_BYPASS. Patch 16's socketMark() returns
         // the bypass bit unconditionally and only adds Android's protect bit when

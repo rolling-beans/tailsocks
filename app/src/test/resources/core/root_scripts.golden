@@ -502,3 +502,17 @@ if [ -d '/data/user/0/app' ]; then
 fi
 [ -d '/storage/emulated/0/Download/Taildrop' ] && chown -R 10234:10234 '/storage/emulated/0/Download/Taildrop' 2>/dev/null
 
+=== wakeRootDaemonScript ===
+for p in $(pgrep -f -- '--socket=' 2>/dev/null); do
+    grep -azFx -- '--socket=/data/user/0/app/files/tailscaled.sock' /proc/$p/cmdline >/dev/null 2>&1 || continue
+    grep -az -- '^--statedir=' /proc/$p/cmdline >/dev/null 2>&1 || continue
+    kill -USR1 $p 2>/dev/null && echo woken
+done
+
+=== daemonMarksByEnvironScript ===
+for p in $(pidof libtailscale.so 2>/dev/null); do
+    grep -az -- '^--statedir=' /proc/$p/cmdline >/dev/null 2>&1 || continue
+    exe=$(readlink /proc/$p/exe 2>/dev/null)
+    case "$exe" in '/data/app/example/lib/arm64'*) echo SOMARK_ENV_OURS; break;; esac
+done
+

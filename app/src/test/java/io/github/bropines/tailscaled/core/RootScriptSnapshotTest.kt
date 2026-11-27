@@ -79,6 +79,8 @@ class RootScriptSnapshotTest {
             "stateHandBackScript" to {
                 RootUtils.stateHandBackScript(10234, "/data/user/0/app", "/storage/emulated/0/Download/Taildrop")
             },
+            "wakeRootDaemonScript" to { RootDaemon.wakeRootDaemonScript("/data/user/0/app/files/tailscaled.sock") },
+            "daemonMarksByEnvironScript" to { SoMarkGate.daemonMarksByEnvironScript("/data/app/example/lib/arm64") },
         )
         return buildString { for ((k, f) in cases) append("=== ").append(k).append(" ===\n").append(f()).append("\n") }
     }
