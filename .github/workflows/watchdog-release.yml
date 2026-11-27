@@ -1,0 +1,175 @@
+name: TailSocks ARM64 unsigned release (watchdog)
+
+on:
+  push:
+    branches: [build/tr-watchdog-6.3.2-release]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch or pull request supersedes the run.
+concurrency:
+  group: watchdog-release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: ARM64 release, Go and release JVM tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive # hev-socks5-tunnel and its lwIP, hev-task-system
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+          cache: false
+
+      # The same key as android.yml's, so the release build on a tag restores
+      # what this job saves: a tag can read only its own caches and the default
+      # branch's, and a cache saved by a tag is read by nobody. Saved below, from
+      # main only, and only when the key is new.
+      - name: Restore the Go caches
+        id: go-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: ${{ runner.os }}-go-${{ hashFiles('appctr/go.sum', 'appctr/TAILSCALE_VERSION', 'appctr/patches/*.patch') }}
+          restore-keys: |
+            ${{ runner.os }}-go-
+
+      # Before build.sh, which runs gofmt -w itself and would hide the problem.
+      - name: Verify Go code formatting
+        run: |
+          cd appctr
+          UNFORMATTED=$(gofmt -l $(find . -name "*.go" -not -path "./tailscale_src/*" -not -path "./orig/*" -not -path "./tmp/*"))
+          if [ -n "$UNFORMATTED" ]; then
+            echo "The following Go files need formatting:"
+            echo "$UNFORMATTED"
+            exit 1
+          fi
+
+      - name: Install the NDK
+        run: |
+          NDK_VER=$(sed -n 's/.*ndkVersion = "\(.*\)".*/\1/p' app/build.gradle.kts)
+          SDK=${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}
+          if [ ! -x "$SDK/ndk/$NDK_VER/ndk-build" ]; then
+            yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VER" > /dev/null
+          fi
+          echo "ANDROID_NDK_HOME=$SDK/ndk/$NDK_VER" >> "$GITHUB_ENV"
+
+      # The Go of appctr/go.mod and the gomobile of its x/mobile, as the release
+      # build uses (android.yml). It also leaves appctr/tailscale_src patched,
+      # which the Go tests below compile against.
+      - name: Build the native core (arm64-v8a)
+        env:
+          TS_ABIS: arm64-v8a
+        run: |
+          cd appctr
+          export GOTOOLCHAIN=go$(awk '$1 == "go" { print $2 }' go.mod)
+          MOBILE_VER=$(awk '$1 == "golang.org/x/mobile" { print $2 }' go.mod)
+          go install golang.org/x/mobile/cmd/gomobile@"$MOBILE_VER"
+          go install golang.org/x/mobile/cmd/gobind@"$MOBILE_VER"
+          bash build.sh
+
+      # The bridge's own tests (the live ones skip without their binaries),
+      # then the patched Tailscale packages that test in seconds.
+      - name: Go tests
+        run: bash .github/workflows/go-tests.sh appctr
+
+      - name: Save the Go caches
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: ${{ steps.go-cache.outputs.cache-primary-key }}
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: "21"
+          distribution: "temurin"
+
+      # Writes Gradle's caches from main only (the action's default) and reads
+      # them everywhere, the release workflow's tags included.
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Assemble optimized unsigned release
+        run: ./gradlew app:assembleRelease -PallowUnsignedRelease -PtargetAbi=arm64-v8a --stacktrace
+        env:
+          ANDROID_HOME: /usr/local/lib/android/sdk
+
+      - name: Release JVM unit tests
+        run: ./gradlew app:testReleaseUnitTest -PtargetAbi=arm64-v8a --stacktrace
+        env:
+          ANDROID_HOME: /usr/local/lib/android/sdk
+
+      - name: Verify native keep rules
+        run: ./gradlew app:verifyReleaseNativeMethods -PtargetAbi=arm64-v8a --stacktrace
+
+      - name: Verify and name unsigned ARM64 APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(find app/build/outputs/apk/release -maxdepth 1 -type f -name 'app-arm64-v8a-release*.apk' | wc -l)" -eq 1
+          apk=$(find app/build/outputs/apk/release -maxdepth 1 -type f -name 'app-arm64-v8a-release*.apk')
+          python3 - "$apk" <<'PYVERIFY'
+          import sys, zipfile, struct, pathlib, xml.etree.ElementTree as ET
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              libs = [n for n in z.namelist() if n.startswith('lib/') and n.endswith('.so')]
+              assert libs and {n.split('/')[1] for n in libs} == {'arm64-v8a'}, libs
+              for n in libs:
+                  h = z.read(n)[:20]
+                  assert h[:4] == bytes([127,69,76,70]) and h[4:6] == bytes([2,1]) and struct.unpack_from('<H', h, 18)[0] == 183, n
+              assert z.testzip() is None
+              print('Verified ARM64 ELF libraries:', len(libs))
+          totals = dict(tests=0, failures=0, errors=0, skipped=0)
+          targets = {'RootDaemonWakeScriptTest': False, 'RootScriptSnapshotTest': False}
+          for f in pathlib.Path('app/build/test-results/testReleaseUnitTest').glob('TEST-*.xml'):
+              r = ET.parse(f).getroot()
+              for k in totals:
+                  totals[k] += int(r.get(k, 0))
+              for k in targets:
+                  if f.stem.endswith(k):
+                      targets[k] = int(r.get('tests', 0)) > int(r.get('skipped', 0)) and int(r.get('failures', 0)) == int(r.get('errors', 0)) == 0
+          print(totals, targets)
+          assert totals['tests'] > 0 and totals['failures'] == totals['errors'] == 0 and all(targets.values())
+          PYVERIFY
+          tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+          "$tools/aapt" dump badging "$apk" | grep -E '^package:|^native-code:'
+          if "$tools/apksigner" verify "$apk"; then
+            echo "Unexpected signature on intentionally unsigned release" >&2
+            exit 1
+          fi
+          mkdir -p out
+          version=$(sed -n 's/^VERSION_NAME=//p' version.properties)
+          cp "$apk" "out/TailSocks-v$version-arm64-v8a-$(git rev-parse --short=8 HEAD)-release-unsigned.apk"
+          (cd out && sha256sum *.apk > SHA256SUMS && cat SHA256SUMS && stat -c '%s %n' *.apk)
+      - name: Upload unsigned release APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: tailsocks-arm64-v8a-release-unsigned
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload release verification reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-verification-reports
+          path: |
+            app/build/test-results/testReleaseUnitTest/
+            app/build/reports/tests/testReleaseUnitTest/
+            app/build/reports/lint-results-release.*
+          if-no-files-found: ignore
+          retention-days: 7
