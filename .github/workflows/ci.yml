@@ -16,7 +16,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, debug/tr-process-watchdog-6.3.2]
     paths-ignore:
       - '**.md'
       - 'docs/**'
